@@ -10,7 +10,9 @@ import { getJustFrequencies } from "../src/calcJustFreq";
 import {
   EVAL_MARGIN_DB_DEFAULT,
   HARMONIC_AWARE_DEFAULT,
+  HARMONIC_CANDIDATE_RANGE_DB,
   HARMONIC_DOMINANCE_DB,
+  HARMONIC_OWN_MAX_ORDER,
   LOW_RESOLUTION_BIN_CENTS,
   NOISE_FLOOR_MIN_BINS,
   NOISE_FLOOR_RANGE_SEMITONES,
@@ -678,6 +680,8 @@ describe("evaluateSpectrum: 倍音を考慮したピーク選択 (harmonicAware)
   it("既定で有効", () => {
     expect(HARMONIC_AWARE_DEFAULT).toBe(true);
     expect(HARMONIC_DOMINANCE_DB).toBe(12);
+    expect(HARMONIC_CANDIDATE_RANGE_DB).toBe(20);
+    expect(HARMONIC_OWN_MAX_ORDER).toBe(3);
   });
 
   it("主ローブの外に分かれた自分のピークを採る (G4 +20 セント、倍音が 1 dB 強い)", () => {
@@ -744,6 +748,89 @@ describe("evaluateSpectrum: 倍音を考慮したピーク選択 (harmonicAware)
     const [c, g] = evaluate(spec, list);
     expect(c.centDeviation!).toBeCloseTo(15, 0);
     expect(g.centDeviation!).toBeCloseTo(40, 0);
+  });
+
+  it("自分の音が倍音より十分強ければ、倍音の位置から離れた弱いピークを採らない", () => {
+    // ビブラートの広がりなどでできる小さな山 (G4 -30 セント、-35 dB) を自分の音と取り違えない
+    const spec = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB - 20, 3: TONE_DB - 20, 4: TONE_DB - 20 }),
+      { freqHz: detune(g4, 2), peakDb: TONE_DB },
+      { freqHz: detune(g4, -30), peakDb: TONE_DB - 35 },
+    ]);
+    const g = evaluate(spec, list)[1];
+    expect(g.harmonicResolved).toBe(false);
+    expect(g.harmonicMasked).toBe(false);
+    expect(g.centDeviation!).toBeCloseTo(2, 0);
+  });
+
+  it("倍音の位置から離れたピークでも、最大ピークより 20 dB 以上弱ければ採らない", () => {
+    const spec = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB, 3: TONE_DB, 4: TONE_DB }),
+      { freqHz: detune(g4, 30), peakDb: TONE_DB - 25 },
+    ]);
+    const g = evaluate(spec, list)[1];
+    expect(g.harmonicMasked).toBe(true);
+    expect(g.centDeviation).toBeNull();
+    // 範囲を広げれば採る
+    expect(evaluate(spec, list, { harmonicCandidateRangeDb: 30 })[1].centDeviation!).toBeCloseTo(30, 0);
+  });
+
+  it("倍音の予測には期待周波数も使う (同じ音の別の奏者の倍音を自分の音として採らない)", () => {
+    // C3 の計測値は強い奏者の -25 セント。別の奏者の第 3 倍音が期待周波数の近く (+5 セント) にある。
+    // G4 は鳴っていない
+    const c3Flat = detune(c3, -25);
+    const spec = simulate([
+      ...[1, 2, 3, 4].map((k) => ({ freqHz: c3Flat * k, peakDb: TONE_DB })),
+      { freqHz: detune(g4, 5), peakDb: TONE_DB - 3 },
+    ]);
+    const [c, g] = evaluate(spec, list);
+    expect(c.centDeviation!).toBeCloseTo(-25, 0);
+    expect(g.centDeviation).toBeNull();
+    expect(g.harmonicMasked).toBe(true);
+  });
+
+  it("判定の dB は options で変えられる (harmonicDominanceDb)", () => {
+    // 自分の音が倍音より 9 dB 強い融合したピーク: 既定 (12 dB) では出さず、8 dB なら出す
+    const spec = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB - 9, 3: TONE_DB - 9, 4: TONE_DB - 9 }),
+      { freqHz: detune(g4, 3), peakDb: TONE_DB },
+    ]);
+    expect(evaluate(spec, list)[1].harmonicMasked).toBe(true);
+    expect(evaluate(spec, list, { harmonicDominanceDb: 8 })[1].harmonicMasked).toBe(false);
+  });
+
+  it("基本周波数が倍音に埋もれても、自分の第 2 倍音が支配的ならそこから値を出す", () => {
+    // C3 の第 3 倍音 (+3 dB) と G4 (+3 セント) が融合する。G4 の第 2 倍音 (G5) に重なる
+    // C3 の第 6 倍音は 30 dB 弱い
+    const spec = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB, 3: TONE_DB + 3, 4: TONE_DB }),
+      ...c3Partials({ 5: TONE_DB - 30, 6: TONE_DB - 30, 7: TONE_DB - 30, 8: TONE_DB - 30 }),
+      { freqHz: detune(g4, 3), peakDb: TONE_DB },
+      { freqHz: 2 * detune(g4, 3), peakDb: TONE_DB },
+    ]);
+    const g = evaluate(spec, list)[1];
+    expect(g.harmonicMasked).toBe(false);
+    expect(g.harmonicResolved).toBe(true);
+    expect(g.centDeviation!).toBeCloseTo(3, 0);
+    // 第 1 倍音だけを見れば値を出せない
+    const onlyFundamental = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB, 3: TONE_DB + 3, 4: TONE_DB }),
+      ...c3Partials({ 5: TONE_DB - 30, 6: TONE_DB - 30, 7: TONE_DB - 30, 8: TONE_DB - 30 }),
+      { freqHz: detune(g4, 3), peakDb: TONE_DB },
+    ]);
+    expect(evaluate(onlyFundamental, list)[1].harmonicMasked).toBe(true);
+  });
+
+  it("自分の第 2 倍音も相手の倍音に埋もれていれば値を出さない", () => {
+    const spec = simulate([
+      ...c3Partials({ 1: TONE_DB, 2: TONE_DB, 3: TONE_DB + 3, 4: TONE_DB }),
+      ...c3Partials({ 5: TONE_DB, 6: TONE_DB, 7: TONE_DB, 8: TONE_DB }),
+      { freqHz: detune(g4, 3), peakDb: TONE_DB },
+      { freqHz: 2 * detune(g4, 3), peakDb: TONE_DB - 6 },
+    ]);
+    const g = evaluate(spec, list)[1];
+    expect(g.harmonicMasked).toBe(true);
+    expect(g.centDeviation).toBeNull();
   });
 
   it("倍音干渉のない和音では結果が見直し前と同じ", () => {

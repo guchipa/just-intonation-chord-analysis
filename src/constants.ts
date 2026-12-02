@@ -197,7 +197,22 @@ export const HARMONIC_PEAK_TOLERANCE_BINS = MAIN_LOBE_HALF_WIDTH_BINS;
 export const HARMONIC_DOMINANCE_DB = 12;
 
 /**
- * 探索窓内の局所ピークのうち、窓内の最大値よりこの dB 以上低いものは候補にしない。
- * Blackman 窓のサイドローブ (約 -58 dB) を別の成分と取り違えないため
+ * 自分の音と倍音が融合したとき、自分の音の第 1〜この次数の倍音の位置で値を出せるかを調べる。
+ * 自分の音の第 n 倍音に重なるのは相手の第 (n × 次数) 倍音で、高次ほど弱く、
+ * 自分の音が上回りやすい
  */
-export const HARMONIC_SIDELOBE_REJECT_DB = 50;
+export const HARMONIC_OWN_MAX_ORDER = 3;
+
+/**
+ * 倍音のレベルを隣の倍音から推定するとき、隣の倍音に他の構成音の成分が重なるかを
+ * この次数まで調べる (自分の音の高次の倍音の位置では、相手の高次の倍音の隣を使うため)
+ */
+export const HARMONIC_LEVEL_CONTAMINATION_MAX_ORDER = 32;
+
+/**
+ * 最大ピークが倍音の位置にあり自分の音が支配的でないとき、倍音の位置から離れたピークを
+ * 自分の音として採る条件 (dB)。最大ピークからこの値以内のピークだけを候補にする。
+ * これより弱いピークは、ビブラートによるスペクトルの広がりや融合したピークの裾にできる
+ * 小さな山であることが多く、自分の音として採ると変化と無関係な値を出す
+ */
+export const HARMONIC_CANDIDATE_RANGE_DB = 20;
