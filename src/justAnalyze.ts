@@ -1,6 +1,8 @@
 import { getJustFrequencies } from "./calcJustFreq";
 import {
   EVAL_MARGIN_DB_DEFAULT,
+  HARMONIC_AWARE_DEFAULT,
+  HARMONIC_DOMINANCE_DB,
   HARMONIC_INTERFERENCE_MAX_ORDER,
   HARMONIC_INTERFERENCE_MIN_ORDER,
   INTERPOLATION_MODE_DEFAULT,
@@ -8,6 +10,8 @@ import {
   MAIN_LOBE_HALF_WIDTH_BINS,
   NOISE_FLOOR_MIN_BINS,
   NOISE_FLOOR_RANGE_SEMITONES,
+  HARMONIC_PEAK_TOLERANCE_BINS,
+  HARMONIC_SIDELOBE_REJECT_DB,
   OUT_OF_RANGE_GUARD_CENTS,
 } from "./constants";
 import {
@@ -51,6 +55,21 @@ export interface EvaluationResult {
    * 決まり、スペクトルには依存しない。計測対象外 (enabled=false) の音は false
    */
   lowResolution: boolean;
+
+  /**
+   * 倍音を考慮したピーク選択 (harmonicAware) で値を出さなかったとき true。
+   * 探索窓内のピークがすべて他の構成音の倍音の予測位置にあり (自分の音と倍音が
+   * 主ローブ内で融合して分離できない、または自分の音が鳴っていない)、ピークのレベルが
+   * 推定した倍音のレベルを HARMONIC_DOMINANCE_DB 以上上回らないとき。
+   * このとき deviation / centDeviation は null。UI では「倍音と重なって計測できない」と示す
+   */
+  harmonicMasked: boolean;
+
+  /**
+   * 倍音を考慮したピーク選択で、探索窓内の最大ピーク (他の構成音の倍音) ではなく
+   * 別のピークを自分の音として採ったとき true
+   */
+  harmonicResolved: boolean;
 
   /**
    * 探索窓内の最大ビンのレベル (dB)。
@@ -99,6 +118,13 @@ export interface EvaluateSpectrumOptions {
    * 省略時は INTERPOLATION_MODE_DEFAULT ("db")。"linear" は見直し前の方式
    */
   interpolationMode?: InterpolationMode;
+  /**
+   * 倍音を考慮したピーク選択を行うか。省略時は HARMONIC_AWARE_DEFAULT (true)。
+   * 他の構成音の倍音が探索窓に入る構成音について、倍音の予測位置 (他の構成音の
+   * 計測値 × 次数) にあるピークを自分の音として採らない。false で見直し前の
+   * 「探索窓内の最大ピーク」に戻す
+   */
+  harmonicAware?: boolean;
 }
 
 /**
@@ -400,6 +426,209 @@ function maxInGuardBand(
   return max;
 }
 
+/** centDeviation (セント) を -1.0〜1.0 の deviation 値に正規化する */
+function toDeviation(centDeviation: number, evalRangeCents: number): number {
+  // これまではピークbin位置から算出していたが、bin飛びや評価範囲の変動で針が大きく跳ねやすい。
+  // ここでは周波数から算出した centDeviation を evalRangeCents で正規化して安定させる。
+  const rawDeviation = evalRangeCents === 0 ? 0 : centDeviation / evalRangeCents;
+  return Math.max(-1, Math.min(1, Math.round(rawDeviation * 1000) / 1000));
+}
+
+/** 構成音ごとの探索窓と 1 回目 (探索窓内の最大ビン) の結果 */
+interface PeakState {
+  /** 期待周波数 (Hz) */
+  est: number;
+  /** 探索窓 (Hz) */
+  minFreq: number;
+  maxFreq: number;
+  /** 探索窓のビン範囲 [lo, hi) */
+  lo: number;
+  hi: number;
+  /** 検出判定の下限 (dB): 絶対値のしきい値とノイズフロア + マージンの大きい方 */
+  floorDb: number;
+  /** 探索窓内の最大ビンのレベル (dB) とその位置 */
+  maxVal: number;
+  peakIdx: number;
+  /** この構成音の計測周波数 (Hz)。倍音を考慮した選択で別のピークを採ったら更新する */
+  freqHz: number;
+  isDetected: boolean;
+}
+
+/** 他の構成音の倍音の予測位置 */
+interface PredictedHarmonic {
+  /** 倍音を出す構成音のインデックス */
+  source: number;
+  /** 倍音次数 */
+  order: number;
+  /** 予測周波数 (Hz) = 倍音を出す構成音の計測周波数 × 次数 */
+  freqHz: number;
+}
+
+/**
+ * 構成音 source の第 order 倍音のレベル (dB) を、同じ構成音の隣の倍音
+ * (order - 1 と order + 1。order - 1 = 1 は基本周波数) のレベルから推定する。
+ * 隣の倍音の位置に他の構成音の成分 (基本周波数・第 2〜第 8 倍音) が重なるときは
+ * その倍音を使わない。使える倍音がなければ null
+ */
+function estimateHarmonicLevelDb(
+  spec: Float32Array,
+  freq: number[],
+  states: (PeakState | null)[],
+  source: number,
+  order: number,
+  tolHz: number
+): number | null {
+  const freqStep = freq[1] - freq[0];
+  const f0 = states[source]!.freqHz;
+  const levels: number[] = [];
+  for (const n of [order - 1, order + 1]) {
+    const fn = n * f0;
+    const center = Math.round((fn - freq[0]) / freqStep);
+    if (n < 1 || center + HARMONIC_PEAK_TOLERANCE_BINS >= spec.length) continue;
+
+    let contaminated = false;
+    for (let m = 0; m < states.length && !contaminated; m++) {
+      const sm = states[m];
+      if (m === source || sm === null) continue;
+      for (let q = 1; q <= HARMONIC_INTERFERENCE_MAX_ORDER; q++) {
+        const fq = q * sm.freqHz;
+        if (fq > fn + tolHz) break;
+        if (Math.abs(fq - fn) <= tolHz) {
+          contaminated = true;
+          break;
+        }
+      }
+    }
+    if (contaminated) continue;
+
+    let level = -Infinity;
+    for (
+      let idx = Math.max(0, center - HARMONIC_PEAK_TOLERANCE_BINS);
+      idx <= center + HARMONIC_PEAK_TOLERANCE_BINS;
+      idx++
+    ) {
+      if (spec[idx] > level) level = spec[idx];
+    }
+    if (Number.isFinite(level)) levels.push(level);
+  }
+  if (levels.length === 0) return null;
+  return levels.reduce((a, b) => a + b, 0) / levels.length;
+}
+
+/**
+ * 倍音を考慮したピーク選択 (evaluateSpectrum の 2 回目)。
+ *
+ * 低い構成音から順に、他の構成音の倍音 (計測周波数 × 第 2〜第 8 次) が探索窓
+ * (± 主ローブの半幅) に入る構成音について、探索窓内の局所ピークを調べる。
+ * - 倍音の予測位置から主ローブの半幅より離れたピークがあれば、そのうち最も強いものを
+ *   自分の音とする (最大ピークが倍音だったときは harmonicResolved)
+ * - すべてのピークが倍音の予測位置にあるとき (自分の音と倍音が融合、または自分の音が
+ *   鳴っていない) は、倍音のレベルを隣の倍音から推定し、ピークがそれを
+ *   HARMONIC_DOMINANCE_DB 以上上回れば値を出す。そうでなければ値を出さない (harmonicMasked)
+ *
+ * evalList と states は更新される
+ */
+function applyHarmonicAwareSelection(
+  spec: Float32Array,
+  freq: number[],
+  states: (PeakState | null)[],
+  evalList: EvaluationResult[],
+  evalRangeCents: number,
+  interpolationMode: InterpolationMode
+): void {
+  if (freq.length < 2) return;
+  const freqStep = freq[1] - freq[0];
+  if (!(freqStep > 0)) return;
+  const tolHz = HARMONIC_PEAK_TOLERANCE_BINS * freqStep;
+
+  // 倍音を出す側 (低い音) を先に確定させる
+  const order = states
+    .map((s, i) => ({ s, i }))
+    .filter((x): x is { s: PeakState; i: number } => x.s !== null)
+    .sort((a, b) => a.s.est - b.s.est)
+    .map((x) => x.i);
+
+  for (const i of order) {
+    const st = states[i]!;
+    if (!st.isDetected) continue;
+
+    // 探索窓 (± 主ローブの半幅) に入る他の構成音の倍音
+    const harmonics: PredictedHarmonic[] = [];
+    for (const j of order) {
+      const sj = states[j]!;
+      if (j === i || !sj.isDetected || !(sj.freqHz > 0)) continue;
+      for (
+        let k = HARMONIC_INTERFERENCE_MIN_ORDER;
+        k <= HARMONIC_INTERFERENCE_MAX_ORDER;
+        k++
+      ) {
+        const h = k * sj.freqHz;
+        if (h > st.maxFreq + tolHz) break;
+        if (h >= st.minFreq - tolHz) harmonics.push({ source: j, order: k, freqHz: h });
+      }
+    }
+    if (harmonics.length === 0) continue;
+
+    // 探索窓内の局所ピーク (検出判定を満たし、サイドローブでないもの)
+    const peaks: { idx: number; db: number; freqHz: number; near: PredictedHarmonic[] }[] = [];
+    for (let idx = Math.max(1, st.lo); idx < Math.min(st.hi, spec.length - 1); idx++) {
+      const v = spec[idx];
+      if (!(v > spec[idx - 1] && v >= spec[idx + 1])) continue;
+      if (v < st.floorDb || v < st.maxVal - HARMONIC_SIDELOBE_REJECT_DB) continue;
+      const f = quadraticInterpolation(spec, idx, freq, interpolationMode);
+      const near = harmonics.filter((h) => Math.abs(f - h.freqHz) <= tolHz);
+      peaks.push({ idx, db: v, freqHz: f, near });
+    }
+    if (peaks.length === 0) continue;
+
+    const result = evalList[i];
+    const setValue = (p: { idx: number; db: number; freqHz: number }) => {
+      const centDeviation = 1200 * Math.log2(p.freqHz / st.est);
+      result.centDeviation = centDeviation;
+      result.deviation = toDeviation(centDeviation, evalRangeCents);
+      result.peakDb = p.db;
+      result.isOutOfRange = false;
+      if (result.debug) {
+        result.debug.peak = { idx: p.idx, freqHz: p.freqHz, db: p.db };
+      }
+      st.freqHz = p.freqHz;
+    };
+
+    const own = peaks.filter(
+      (p) => p.near.length === 0 && p.freqHz >= st.minFreq && p.freqHz <= st.maxFreq
+    );
+    if (own.length > 0) {
+      const best = own.reduce((a, b) => (b.db > a.db ? b : a));
+      if (best.idx !== st.peakIdx) {
+        setValue(best);
+        result.harmonicResolved = true;
+      }
+      continue;
+    }
+
+    // すべてのピークが倍音の予測位置にある: 最も強いピークで、自分の音が支配的かを調べる
+    const fused = peaks.reduce((a, b) => (b.db > a.db ? b : a));
+    let harmonicPower = 0;
+    let known = true;
+    for (const h of fused.near) {
+      const level = estimateHarmonicLevelDb(spec, freq, states, h.source, h.order, tolHz);
+      if (level === null) {
+        known = false;
+        break;
+      }
+      harmonicPower += 10 ** (level / 10);
+    }
+    const harmonicDb = known ? 10 * Math.log10(harmonicPower) : Infinity;
+    if (fused.db - harmonicDb >= HARMONIC_DOMINANCE_DB) {
+      if (fused.idx !== st.peakIdx) setValue(fused);
+      continue;
+    }
+    result.deviation = null;
+    result.centDeviation = null;
+    result.harmonicMasked = true;
+  }
+}
+
 /**
  * 演奏された音の評価
  * @param spec 各周波数に対するスペクトル（強さ）- AnalyserNode.getFloatFrequencyData() の結果
@@ -441,6 +670,8 @@ export function evaluateSpectrum(
   const interference = findHarmonicInterference(estFreqs, evalRangeCents);
 
   const evalList: EvaluationResult[] = [];
+  // 倍音を考慮したピーク選択に使う、構成音ごとの探索窓と 1 回目のピーク (計測対象外・窓が空なら null)
+  const peakStates: (PeakState | null)[] = [];
 
   for (let i = 0; i < estFreqs.length; i++) {
     const est_f = estFreqs[i];
@@ -454,9 +685,12 @@ export function evaluateSpectrum(
         isOutOfRange: false,
         isAmbiguous: false,
         lowResolution: false,
+        harmonicMasked: false,
+        harmonicResolved: false,
         peakDb: null,
         noiseFloorDb: null,
       });
+      peakStates.push(null);
       continue;
     }
 
@@ -510,6 +744,8 @@ export function evaluateSpectrum(
         isOutOfRange: false,
         isAmbiguous: interference[i] !== null,
         lowResolution,
+        harmonicMasked: false,
+        harmonicResolved: false,
         peakDb: null,
         noiseFloorDb: null,
       };
@@ -525,6 +761,7 @@ export function evaluateSpectrum(
         };
       }
       evalList.push(base);
+      peakStates.push(null);
       continue;
     }
 
@@ -597,6 +834,8 @@ export function evaluateSpectrum(
       isOutOfRange,
       isAmbiguous: interference[i] !== null,
       lowResolution,
+      harmonicMasked: false,
+      harmonicResolved: false,
       peakDb: maxVal,
       noiseFloorDb,
     };
@@ -609,8 +848,7 @@ export function evaluateSpectrum(
       // deviation値（-1.0〜1.0）
       // これまではピークbin位置から算出していたが、bin飛びや評価範囲の変動で針が大きく跳ねやすい。
       // ここでは周波数から算出した centDeviation を evalRangeCents で正規化して安定させる。
-      const rawDeviation = evalRangeCents === 0 ? 0 : centDeviation / evalRangeCents;
-      result.deviation = Math.max(-1, Math.min(1, Math.round(rawDeviation * 1000) / 1000));
+      result.deviation = toDeviation(centDeviation, evalRangeCents);
       result.centDeviation = centDeviation;
     }
 
@@ -627,6 +865,30 @@ export function evaluateSpectrum(
     }
 
     evalList.push(result);
+    peakStates.push({
+      est: est_f,
+      minFreq,
+      maxFreq,
+      lo: evalRangeMin,
+      hi: evalRangeMax,
+      floorDb: Math.max(evalThreshold, marginFloorDb),
+      maxVal,
+      peakIdx,
+      freqHz: actualFreq,
+      isDetected,
+    });
+  }
+
+  const harmonicAware = options.harmonicAware ?? HARMONIC_AWARE_DEFAULT;
+  if (harmonicAware) {
+    applyHarmonicAwareSelection(
+      spec,
+      freq,
+      peakStates,
+      evalList,
+      evalRangeCents,
+      interpolationMode
+    );
   }
 
   return evalList;

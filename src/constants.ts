@@ -172,3 +172,32 @@ export const HARMONIC_INTERFERENCE_MAX_ORDER = 8;
  * 48 kHz / fftSize 32768 (ビン幅 1.46 Hz) では約 126 Hz 未満 (B2 以下) が該当する
  */
 export const LOW_RESOLUTION_BIN_CENTS = 20;
+
+// --- 倍音を考慮したピーク選択 (evaluateSpectrum の harmonicAware) ---
+
+/**
+ * 倍音を考慮したピーク選択の既定値。
+ * true なら、他の構成音の倍音 (第 2〜第 HARMONIC_INTERFERENCE_MAX_ORDER) が探索窓に入る構成音で、
+ * 倍音の位置にあるピークを自分の音として採らない。倍音と自分の音が主ローブ内で融合して
+ * 分離できず、倍音が無視できない強さなら値を出さない (harmonicMasked)
+ */
+export const HARMONIC_AWARE_DEFAULT = true;
+
+/**
+ * 倍音の予測位置からこのビン数以内のピークは、倍音 (または倍音と融合した自分の音) とみなす。
+ * Blackman 窓の主ローブの半幅と同じ。これより離れた 2 成分は別のピークとして分離できる
+ */
+export const HARMONIC_PEAK_TOLERANCE_BINS = MAIN_LOBE_HALF_WIDTH_BINS;
+
+/**
+ * 融合したピークで値を出す条件 (dB)。ピークのレベルが、推定した倍音のレベルを
+ * この値以上上回れば自分の音が支配的とみなして値を出す。
+ * 12 dB は振幅比 0.25 に当たり、融合したピークの位置は自分の音の変化のおよそ 8 割以上に追従する
+ */
+export const HARMONIC_DOMINANCE_DB = 12;
+
+/**
+ * 探索窓内の局所ピークのうち、窓内の最大値よりこの dB 以上低いものは候補にしない。
+ * Blackman 窓のサイドローブ (約 -58 dB) を別の成分と取り違えないため
+ */
+export const HARMONIC_SIDELOBE_REJECT_DB = 50;
