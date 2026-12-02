@@ -172,3 +172,47 @@ export const HARMONIC_INTERFERENCE_MAX_ORDER = 8;
  * 48 kHz / fftSize 32768 (ビン幅 1.46 Hz) では約 126 Hz 未満 (B2 以下) が該当する
  */
 export const LOW_RESOLUTION_BIN_CENTS = 20;
+
+// --- 倍音を考慮したピーク選択 (evaluateSpectrum の harmonicAware) ---
+
+/**
+ * 倍音を考慮したピーク選択の既定値。
+ * true なら、他の構成音の倍音 (第 2〜第 HARMONIC_INTERFERENCE_MAX_ORDER) が探索窓に入る構成音で、
+ * 倍音の位置にあるピークを自分の音として採らない。倍音と自分の音が主ローブ内で融合して
+ * 分離できず、倍音が無視できない強さなら値を出さない (harmonicMasked)
+ */
+export const HARMONIC_AWARE_DEFAULT = true;
+
+/**
+ * 倍音の予測位置からこのビン数以内のピークは、倍音 (または倍音と融合した自分の音) とみなす。
+ * Blackman 窓の主ローブの半幅と同じ。これより離れた 2 成分は別のピークとして分離できる
+ */
+export const HARMONIC_PEAK_TOLERANCE_BINS = MAIN_LOBE_HALF_WIDTH_BINS;
+
+/**
+ * 融合したピークで値を出す条件 (dB)。ピークのレベルが、推定した倍音のレベルを
+ * この値以上上回れば自分の音が支配的とみなして値を出す。
+ * 12 dB は振幅比 0.25 に当たり、融合したピークの位置は自分の音の変化のおよそ 8 割以上に追従する
+ */
+export const HARMONIC_DOMINANCE_DB = 12;
+
+/**
+ * 自分の音と倍音が融合したとき、自分の音の第 1〜この次数の倍音の位置で値を出せるかを調べる。
+ * 自分の音の第 n 倍音に重なるのは相手の第 (n × 次数) 倍音で、高次ほど弱く、
+ * 自分の音が上回りやすい
+ */
+export const HARMONIC_OWN_MAX_ORDER = 3;
+
+/**
+ * 倍音のレベルを隣の倍音から推定するとき、隣の倍音に他の構成音の成分が重なるかを
+ * この次数まで調べる (自分の音の高次の倍音の位置では、相手の高次の倍音の隣を使うため)
+ */
+export const HARMONIC_LEVEL_CONTAMINATION_MAX_ORDER = 32;
+
+/**
+ * 最大ピークが倍音の位置にあり自分の音が支配的でないとき、倍音の位置から離れたピークを
+ * 自分の音として採る条件 (dB)。最大ピークからこの値以内のピークだけを候補にする。
+ * これより弱いピークは、ビブラートによるスペクトルの広がりや融合したピークの裾にできる
+ * 小さな山であることが多く、自分の音として採ると変化と無関係な値を出す
+ */
+export const HARMONIC_CANDIDATE_RANGE_DB = 20;

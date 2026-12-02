@@ -52,6 +52,9 @@ Processing runs in this order (the JI target depends on the root, so root estima
    neighbours to get a sub-bin frequency estimate `f_peak`. The fit is done on the
    dB values (`interpolationMode: "db"`, the default). The paper converts dB to
    linear amplitude first (`interpolationMode: "linear"`).
+   Since the paper, when a harmonic of another chord tone falls inside the window,
+   peaks at the predicted harmonic positions are not taken as this tone
+   (`harmonicAware`, see [Changes after the paper](#changes-after-the-paper)).
 5. **Cent deviation**: `1200 · log2(f_peak / f_JI)`. A normalized value
    (`centDeviation / evalRangeCents`, clipped to −1…1) is also returned.
 
@@ -139,6 +142,9 @@ Options:
 |--------|---------|---------|
 | `evalMarginDb` | `15` | A tone counts as sounding only if its peak is at least this many dB above the local noise floor. `null` restores the pre-revision decision (absolute threshold only, and out-of-window peaks are not rejected) |
 | `interpolationMode` | `"db"` | Amplitude scale used for the parabolic fit: `"db"` or `"linear"` (pre-revision) |
+| `harmonicAware` | `true` | Do not take a peak at a predicted harmonic of another chord tone as this tone; withhold the value when the tone and the harmonic fuse and the harmonic is not negligible. `false` restores the pre-revision window maximum |
+| `harmonicDominanceDb` | `12` | With `harmonicAware`: how far (dB) the tone's own harmonic (n = 1–3) must exceed the estimated level of the overlapping partials to be reported |
+| `harmonicCandidateRangeDb` | `20` | With `harmonicAware`: a peak away from the harmonics is taken as the tone only within this many dB of the strongest peak |
 | `includeDebug` | `false` | Also return the search range and peak bin of each tone |
 
 Each `EvaluationResult` holds:
@@ -151,6 +157,8 @@ Each `EvaluationResult` holds:
 | `isOutOfRange` | A component was found outside the ±`evalRangeCents` window (the tone is more than `evalRangeCents` off) |
 | `isAmbiguous` | A 2nd–8th harmonic of another chord tone falls inside this tone's window and may be picked up instead |
 | `lowResolution` | One FFT bin is wider than 20 cent at this pitch |
+| `harmonicMasked` | The value was withheld: the strongest peak sits on a predicted harmonic of another chord tone, none of the tone's own harmonics 1–3 is `harmonicDominanceDb` above the overlapping partials, and no other strong enough peak is away from the harmonics |
+| `harmonicResolved` | The window maximum was another tone's harmonic, and the value was taken from another peak (a separate peak, or the tone's own 2nd/3rd harmonic) |
 
 ## Changes after the paper
 
@@ -164,7 +172,7 @@ Conditions: 48 kHz, `fftSize` 32768, `evalRangeCents` 50, `evalThreshold` −100
 | 1 | A tone that is not played still gets a value. `evalThreshold` is usually below the noise floor, so the window maximum always passes | Estimate the local noise floor as the median dB of the bins within ±4 semitones of the target (excluding the search windows of all chord tones plus the main-lobe width) and require `peak ≥ floor + evalMarginDb` |
 | 2 | A tone more than ±50 cent off is reported with a value near ±50 cent, taken from the skirt of its main lobe at the window edge | Report `null` unless the window maximum is a local maximum of the whole spectrum and its interpolated frequency lies inside the window. Set `isOutOfRange` |
 | 3 | Fitting the parabola on linear amplitude is biased for the Blackman window (up to 1.1 cent for a single tone at 98 Hz and above) | Fit on dB values (`interpolationMode: "db"`); the bias drops below 0.2 cent |
-| 4 | A harmonic of another part inside the window is picked up when it is at least as loud as the target | Not solved; flagged with `isAmbiguous` |
+| 4 | A harmonic of another part inside the window is picked up when it is at least as loud as the target | Flagged with `isAmbiguous`. Peaks at predicted harmonic positions are not taken as the tone; a fused peak is reported only if it clearly dominates the harmonic (`harmonicAware`, see below) |
 | 5 | Below about 126 Hz one bin is wider than 20 cent, so nearby components cannot be separated | Not solved (`fftSize` 32768 is the maximum of `AnalyserNode`); flagged with `lowResolution` |
 
 Details of the decision:
@@ -178,7 +186,32 @@ Details of the decision:
   When nothing in the window is detected, the band from the window edge out to
   ±100 cent is also checked; a component there that passes the detection decision
   sets `isOutOfRange`. The band never reaches into another chord tone's window.
-- **Reproducing the paper**: pass `{ interpolationMode: "linear", evalMarginDb: null }`.
+- **Harmonic-aware peak selection** (`harmonicAware`): chord tones are processed
+  from low to high. For each tone, every other detected chord tone's measured
+  frequency and expected frequency, times 2–8, give the predicted harmonic positions.
+  The expected frequency is included because, when several players sound the same
+  note, the measured frequency is that of the strongest player and the others'
+  harmonics lie near the expected position. Local peaks in the window that pass the
+  detection decision are then examined:
+  1. If the strongest peak is more than 3 bins (the main-lobe half-width) from every
+     predicted harmonic, it is the tone itself and the result is unchanged.
+  2. Otherwise it is a harmonic, or the tone fused with one. The tone's own
+     harmonics n = 1–3 are then examined: near n × the fused peak, the strongest
+     peak is compared with the components predicted to overlap it (other chord
+     tones' partials at that frequency). Each overlapping partial's level is
+     estimated as the mean dB of the same source's neighbouring partials (orders
+     m−1 and m+1, skipping any partial that coincides with another chord tone's
+     component). The tone's n-th harmonic overlaps the source's (n·k)-th, which
+     is usually much weaker, and the neighbour estimate is more accurate at high
+     orders. If the best margin is at least `harmonicDominanceDb` (default 12 dB,
+     amplitude ratio 0.25), the value is taken from that peak divided by n
+     (`harmonicResolved` when n > 1 or the peak is not the window maximum).
+  3. Otherwise the strongest peak that is away from every predicted harmonic and
+     within `harmonicCandidateRangeDb` (default 20 dB) of the strongest peak is taken
+     (`harmonicResolved`). Weaker peaks are usually ripples from vibrato or the skirt
+     of the fused peak and do not follow the tone.
+  4. If there is no such peak, the value is `null` and `harmonicMasked` is set.
+- **Reproducing the paper**: pass `{ interpolationMode: "linear", evalMarginDb: null, harmonicAware: false }`.
   The output then matches the pre-revision implementation exactly
   (checked against a frozen copy in `__tests__/justAnalyze.detection.test.ts`).
   `isOutOfRange` is still set in this mode, but the value is reported as before.
